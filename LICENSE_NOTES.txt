@@ -1,0 +1,1 @@
+OpenStreetMap data is © OpenStreetMap contributors and is available under the Open Database License (ODbL). This application is an independent client; it does not grant rights beyond the source license or the service terms of the APIs used. Review ODbL attribution and share-alike obligations before public or commercial distribution of an extracted or derived database.
