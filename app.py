@@ -8,6 +8,7 @@ import streamlit as st
 
 from collectors.osm_collector import (
     CATEGORY_TAGS,
+    DEFAULT_CONTACT_EMAIL,
     collect_businesses,
     geocode_place,
     resolve_boundary_mode,
@@ -85,6 +86,11 @@ with st.sidebar:
         help="Administrative area uses the exact OSM boundary when Nominatim resolves a relation or way.",
     )
     boundary_mode = "area" if boundary_label.startswith("Administrative") else "bbox"
+    contact_email = st.text_input(
+        "Contact email (OSM policy)",
+        value=DEFAULT_CONTACT_EMAIL,
+        help="Nominatim requires a valid contact email in the User-Agent header (never an example.org placeholder).",
+    )
     st.markdown("---")
     st.caption("A single area query is made for the selected categories. Please avoid repeated rapid requests to public services.")
 
@@ -102,7 +108,7 @@ with tab_collect:
     if st.button("Collect businesses", type="primary", disabled=(not place.strip() or not categories)):
         try:
             with st.spinner(f"Finding the location: {place}"):
-                location = geocode_place(place.strip())
+                location = geocode_place(place.strip(), contact_email=contact_email)
             effective_mode = resolve_boundary_mode(location, boundary_mode)
             mode_note = (
                 f"OSM {location.get('osm_type')} area"
@@ -115,7 +121,12 @@ with tab_collect:
                 f"{location['north']:.4f}, {location['east']:.4f})"
             )
             with st.spinner("Querying OpenStreetMap. This may take a little while..."):
-                raw_records = collect_businesses(location, categories, boundary_mode=boundary_mode)
+                raw_records = collect_businesses(
+                    location,
+                    categories,
+                    boundary_mode=boundary_mode,
+                    contact_email=contact_email,
+                )
             st.session_state["last_raw"] = raw_records
             df = records_to_dataframe(raw_records)
             if df.empty:

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 
@@ -8,8 +9,13 @@ from processors.data_cleaner import normalize_records
 DB_PATH = Path(__file__).resolve().parents[1] / "businesses.db"
 
 
+@contextmanager
 def _connect(db_path=None):
-    return sqlite3.connect(db_path or DB_PATH)
+    conn = sqlite3.connect(db_path or DB_PATH)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def init_db(db_path=None):

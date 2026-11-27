@@ -1,8 +1,14 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
-from collectors.osm_collector import _build_query, resolve_boundary_mode
+from collectors.osm_collector import (
+    _build_query,
+    _build_user_agent,
+    _request_with_retry,
+    resolve_boundary_mode,
+)
 from database.db_manager import init_db, load_records, save_records
 from processors.data_cleaner import (
     _normalize_name,
@@ -144,6 +150,20 @@ class CollectorTests(unittest.TestCase):
         loc = {"south": 1.0, "west": 1.0, "north": 2.0, "east": 2.0}
         with self.assertRaises(ValueError):
             _build_query(loc, ["Nonexistent Category"])
+
+    def test_build_user_agent_uses_custom_contact(self):
+        ua = _build_user_agent("team@mydomain.in")
+        self.assertIn("team@mydomain.in", ua)
+        self.assertNotIn("example.org", _build_user_agent())
+
+    def test_request_with_retry_stops_immediately_on_403(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        with patch("collectors.osm_collector.requests.get", return_value=mock_resp) as mock_get:
+            with self.assertRaises(RuntimeError) as ctx:
+                _request_with_retry("https://nominatim.openstreetmap.org/search", attempts=3)
+            self.assertEqual(mock_get.call_count, 1)
+            self.assertIn("403 Forbidden", str(ctx.exception))
 
 
 class DbManagerTests(unittest.TestCase):

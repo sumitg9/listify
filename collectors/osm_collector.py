@@ -6,10 +6,12 @@ import requests
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+DEFAULT_CONTACT_EMAIL = os.getenv("LBC_CONTACT_EMAIL", "sumitg9@gmail.com")
 USER_AGENT = os.getenv(
     "LBC_USER_AGENT",
-    "LocalBusinessCollector/1.0 (local research tool; contact: maintainer@example.org)",
+    f"LocalBusinessCollector/1.0 (local research tool; contact: {DEFAULT_CONTACT_EMAIL})",
 )
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 CATEGORY_TAGS = {
     "Restaurants & Cafes": {
@@ -64,8 +66,26 @@ def _retry_delay_seconds(attempt, response=None):
     return 3 * (attempt + 1)
 
 
-def _request_with_retry(url, *, params=None, data=None, timeout=90, attempts=3):
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+def _build_user_agent(contact_email=None):
+    cleaned = (contact_email or "").strip()
+    if cleaned and cleaned != DEFAULT_CONTACT_EMAIL:
+        return f"LocalBusinessCollector/1.0 (local research tool; contact: {cleaned})"
+    return USER_AGENT
+
+
+def _request_with_retry(
+    url,
+    *,
+    params=None,
+    data=None,
+    timeout=90,
+    attempts=3,
+    user_agent=None,
+):
+    headers = {
+        "User-Agent": user_agent or USER_AGENT,
+        "Accept": "application/json",
+    }
     last_error = None
     for attempt in range(attempts):
         response = None
@@ -74,21 +94,37 @@ def _request_with_retry(url, *, params=None, data=None, timeout=90, attempts=3):
                 response = requests.post(url, data=data, headers=headers, timeout=timeout)
             else:
                 response = requests.get(url, params=params, headers=headers, timeout=timeout)
+            if response.status_code == 403:
+                raise RuntimeError(
+                    "Nominatim/Overpass rejected the request with 403 Forbidden. "
+                    "Ensure a valid contact email (not an example.org placeholder) is set in the sidebar or LBC_USER_AGENT."
+                )
             response.raise_for_status()
             return response
+        except requests.HTTPError as exc:
+            last_error = exc
+            status = exc.response.status_code if exc.response is not None else None
+            if status not in RETRYABLE_STATUS_CODES or attempt >= attempts - 1:
+                break
+            time.sleep(_retry_delay_seconds(attempt, response=response))
         except requests.RequestException as exc:
             last_error = exc
             if attempt < attempts - 1:
                 time.sleep(_retry_delay_seconds(attempt, response=response))
-    raise RuntimeError(f"Public map service request failed after {attempts} attempts: {last_error}")
+    raise RuntimeError(f"Public map service request failed: {last_error}")
 
 
-def geocode_place(place):
+def geocode_place(place, contact_email=None):
     """Resolve a place once using Nominatim and return its bounding box and OSM identity."""
+    email = (contact_email or DEFAULT_CONTACT_EMAIL).strip()
+    params = {"q": place, "format": "jsonv2", "limit": 1, "addressdetails": 1}
+    if email:
+        params["email"] = email
     response = _request_with_retry(
         NOMINATIM_URL,
-        params={"q": place, "format": "jsonv2", "limit": 1, "addressdetails": 1},
+        params=params,
         timeout=30,
+        user_agent=_build_user_agent(email),
     )
     results = response.json()
     if not results:
@@ -152,10 +188,15 @@ def _build_query(location, selected_categories, boundary_mode="area"):
     return f"[out:json][timeout:90];{prefix}(" + "".join(sorted(selectors)) + ");out center tags;"
 
 
-def collect_businesses(location, selected_categories, boundary_mode="area"):
+def collect_businesses(location, selected_categories, boundary_mode="area", contact_email=None):
     """Query Overpass for named OSM objects in the selected categories and area."""
     query = _build_query(location, selected_categories, boundary_mode=boundary_mode)
-    response = _request_with_retry(OVERPASS_URL, data={"data": query}, timeout=120)
+    response = _request_with_retry(
+        OVERPASS_URL,
+        data={"data": query},
+        timeout=120,
+        user_agent=_build_user_agent(contact_email),
+    )
     payload = response.json()
     elements = payload.get("elements", [])
     # Keep one copy per OSM object.
