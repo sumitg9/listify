@@ -7,6 +7,7 @@ from collectors.osm_collector import (
     _build_query,
     _build_user_agent,
     _request_with_retry,
+    geocode_place,
     resolve_boundary_mode,
 )
 from database.db_manager import init_db, load_records, save_records
@@ -164,6 +165,87 @@ class CollectorTests(unittest.TestCase):
                 _request_with_retry("https://nominatim.openstreetmap.org/search", attempts=3)
             self.assertEqual(mock_get.call_count, 1)
             self.assertIn("403 Forbidden", str(ctx.exception))
+
+    def test_geocode_place_uses_photon_fallback_on_typo(self):
+        nom_empty = MagicMock()
+        nom_empty.json.return_value = []
+
+        photon_resp = MagicMock()
+        photon_resp.json.return_value = {
+            "features": [
+                {
+                    "properties": {
+                        "name": "West Bengal",
+                        "country": "India",
+                        "type": "state",
+                        "osm_type": "R",
+                        "osm_id": 1960177,
+                    },
+                    "geometry": {"coordinates": [87.68, 22.99]},
+                },
+                {
+                    "properties": {
+                        "name": "Jalpaiguri",
+                        "state": "West Bengal",
+                        "country": "India",
+                        "type": "city",
+                        "osm_type": "R",
+                        "osm_id": 556150,
+                    },
+                    "geometry": {"coordinates": [88.72, 26.52]},
+                },
+            ]
+        }
+
+        nom_resolved = MagicMock()
+        nom_resolved.json.return_value = [
+            {
+                "display_name": "Jalpaiguri, West Bengal, India",
+                "boundingbox": ["26.48", "26.56", "88.68", "88.76"],
+                "lat": "26.52",
+                "lon": "88.72",
+                "osm_type": "relation",
+                "osm_id": 556150,
+            }
+        ]
+
+        with patch(
+            "collectors.osm_collector._request_with_retry",
+            side_effect=[nom_empty, photon_resp, nom_resolved],
+        ) as mock_req:
+            loc = geocode_place("jalpiguri, west bengal")
+            self.assertEqual(loc["display_name"], "Jalpaiguri, West Bengal, India")
+            self.assertEqual(loc["osm_type"], "relation")
+            self.assertEqual(loc["osm_id"], 556150)
+            self.assertEqual(loc["resolved_via"], "photon_fallback")
+            self.assertEqual(mock_req.call_count, 3)
+
+    def test_geocode_place_rejects_state_only_fallback_and_raises(self):
+        nom_empty = MagicMock()
+        nom_empty.json.return_value = []
+
+        photon_state_only = MagicMock()
+        photon_state_only.json.return_value = {
+            "features": [
+                {
+                    "properties": {
+                        "name": "West Bengal",
+                        "country": "India",
+                        "type": "state",
+                        "osm_type": "R",
+                        "osm_id": 1960177,
+                    },
+                    "geometry": {"coordinates": [87.68, 22.99]},
+                }
+            ]
+        }
+
+        with patch(
+            "collectors.osm_collector._request_with_retry",
+            side_effect=[nom_empty, photon_state_only],
+        ):
+            with self.assertRaises(ValueError):
+                geocode_place("zzzzzzzz, west bengal")
 
 
 class DbManagerTests(unittest.TestCase):

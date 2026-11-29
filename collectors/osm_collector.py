@@ -1,3 +1,4 @@
+from difflib import SequenceMatcher
 import os
 import re
 import time
@@ -5,6 +6,8 @@ import time
 import requests
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_LOOKUP_URL = "https://nominatim.openstreetmap.org/lookup"
+PHOTON_URL = "https://photon.komoot.io/api/"
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
 DEFAULT_CONTACT_EMAIL = os.getenv("LBC_CONTACT_EMAIL", "sumitg9@gmail.com")
 USER_AGENT = os.getenv(
@@ -12,6 +15,7 @@ USER_AGENT = os.getenv(
     f"LocalBusinessCollector/1.0 (local research tool; contact: {DEFAULT_CONTACT_EMAIL})",
 )
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+PHOTON_OSM_TYPE_MAP = {"N": "node", "W": "way", "R": "relation"}
 
 CATEGORY_TAGS = {
     "Restaurants & Cafes": {
@@ -114,27 +118,12 @@ def _request_with_retry(
     raise RuntimeError(f"Public map service request failed: {last_error}")
 
 
-def geocode_place(place, contact_email=None):
-    """Resolve a place once using Nominatim and return its bounding box and OSM identity."""
-    email = (contact_email or DEFAULT_CONTACT_EMAIL).strip()
-    params = {"q": place, "format": "jsonv2", "limit": 1, "addressdetails": 1}
-    if email:
-        params["email"] = email
-    response = _request_with_retry(
-        NOMINATIM_URL,
-        params=params,
-        timeout=30,
-        user_agent=_build_user_agent(email),
-    )
-    results = response.json()
-    if not results:
-        raise ValueError(f"Could not find '{place}'. Try a more specific place name.")
-    item = results[0]
+def _nominatim_item_to_location(item, fallback_name, resolved_via=None):
     # Nominatim boundingbox order: south, north, west, east
     south, north, west, east = [float(x) for x in item["boundingbox"]]
     osm_id_raw = item.get("osm_id")
-    return {
-        "display_name": item.get("display_name", place),
+    location = {
+        "display_name": item.get("display_name", fallback_name),
         "south": south,
         "west": west,
         "north": north,
@@ -144,6 +133,179 @@ def geocode_place(place, contact_email=None):
         "osm_type": item.get("osm_type"),
         "osm_id": int(osm_id_raw) if osm_id_raw is not None else None,
     }
+    if resolved_via:
+        location["resolved_via"] = resolved_via
+    return location
+
+
+def _score_photon_feature(feature, primary_query, context_tokens):
+    props = feature.get("properties", {})
+    name = str(props.get("name") or "").strip()
+    if not name:
+        return None
+
+    place_type = str(props.get("type") or "").lower()
+    primary_lower = primary_query.lower()
+    # Avoid matching an entire state/country when the user asked for a city/locality typo.
+    if place_type in ("state", "country") and name.lower() != primary_lower:
+        return None
+
+    similarity = SequenceMatcher(None, primary_lower, name.lower()).ratio()
+    if similarity < 0.45:
+        return None
+
+    type_weights = {
+        "city": 30,
+        "locality": 28,
+        "district": 25,
+        "county": 20,
+        "street": 10,
+        "house": -15,
+    }
+    score = similarity * 50 + type_weights.get(place_type, 5)
+
+    haystack = " ".join(
+        str(props.get(k) or "").lower()
+        for k in ("state", "county", "district", "city", "country")
+    )
+    for token in context_tokens:
+        if token in haystack:
+            score += 25
+
+    if props.get("osm_type") in ("R", "W"):
+        score += 5
+    return score
+
+
+def _photon_feature_to_location(feature, fallback_name):
+    props = feature.get("properties", {})
+    coords = feature.get("geometry", {}).get("coordinates") or [0.0, 0.0]
+    lon, lat = float(coords[0]), float(coords[1])
+    extent = props.get("extent")
+    if isinstance(extent, list) and len(extent) == 4:
+        # Photon extent order: [west, north, east, south]
+        west, north, east, south = [float(x) for x in extent]
+    else:
+        south, west, north, east = lat - 0.02, lon - 0.02, lat + 0.02, lon + 0.02
+
+    display_parts = [
+        props.get("name"),
+        props.get("county"),
+        props.get("state"),
+        props.get("country"),
+    ]
+    display_name = ", ".join(str(p) for p in display_parts if p) or fallback_name
+    osm_id_raw = props.get("osm_id")
+    return {
+        "display_name": display_name,
+        "south": south,
+        "west": west,
+        "north": north,
+        "east": east,
+        "lat": lat,
+        "lon": lon,
+        "osm_type": PHOTON_OSM_TYPE_MAP.get(props.get("osm_type")),
+        "osm_id": int(osm_id_raw) if osm_id_raw is not None else None,
+        "resolved_via": "photon_fallback",
+    }
+
+
+def _fallback_geocode_photon(place, email, user_agent):
+    parts = [p.strip() for p in place.split(",") if p.strip()]
+    if not parts:
+        return None
+    primary = parts[0]
+    context_tokens = [p.lower() for p in parts[1:]]
+
+    response = _request_with_retry(
+        PHOTON_URL,
+        params={"q": primary, "limit": 8},
+        timeout=20,
+        attempts=2,
+        user_agent=user_agent,
+    )
+    features = response.json().get("features", [])
+    scored = []
+    for feature in features:
+        score = _score_photon_feature(feature, primary, context_tokens)
+        if score is not None:
+            scored.append((score, feature))
+    if not scored:
+        return None
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_feature = scored[0][1]
+    props = best_feature.get("properties", {})
+
+    canonical_query = ", ".join(
+        str(p)
+        for p in (props.get("name"), props.get("state"), props.get("country"))
+        if p
+    )
+    if canonical_query:
+        nom_params = {"q": canonical_query, "format": "jsonv2", "limit": 1, "addressdetails": 1}
+        if email:
+            nom_params["email"] = email
+        nom_resp = _request_with_retry(
+            NOMINATIM_URL,
+            params=nom_params,
+            timeout=30,
+            attempts=2,
+            user_agent=user_agent,
+        )
+        nom_results = nom_resp.json()
+        if nom_results:
+            return _nominatim_item_to_location(
+                nom_results[0], place, resolved_via="photon_fallback"
+            )
+
+    osm_letter = props.get("osm_type")
+    osm_id_raw = props.get("osm_id")
+    if osm_letter in PHOTON_OSM_TYPE_MAP and osm_id_raw is not None:
+        lookup_params = {"osm_ids": f"{osm_letter}{osm_id_raw}", "format": "jsonv2"}
+        if email:
+            lookup_params["email"] = email
+        lookup_resp = _request_with_retry(
+            NOMINATIM_LOOKUP_URL,
+            params=lookup_params,
+            timeout=30,
+            attempts=2,
+            user_agent=user_agent,
+        )
+        lookup_results = lookup_resp.json()
+        if lookup_results:
+            return _nominatim_item_to_location(
+                lookup_results[0], place, resolved_via="photon_fallback"
+            )
+
+    return _photon_feature_to_location(best_feature, place)
+
+
+def geocode_place(place, contact_email=None):
+    """Resolve a place using Nominatim, with a typo-tolerant Photon fallback."""
+    email = (contact_email or DEFAULT_CONTACT_EMAIL).strip()
+    user_agent = _build_user_agent(email)
+    params = {"q": place, "format": "jsonv2", "limit": 1, "addressdetails": 1}
+    if email:
+        params["email"] = email
+    response = _request_with_retry(
+        NOMINATIM_URL,
+        params=params,
+        timeout=30,
+        user_agent=user_agent,
+    )
+    results = response.json()
+    if results:
+        return _nominatim_item_to_location(results[0], place)
+
+    try:
+        fallback = _fallback_geocode_photon(place, email, user_agent)
+        if fallback is not None:
+            return fallback
+    except RuntimeError:
+        pass
+
+    raise ValueError(f"Could not find '{place}'. Check spelling or try a more specific place name.")
 
 
 def _overpass_area_id(location):

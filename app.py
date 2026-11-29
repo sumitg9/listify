@@ -115,8 +115,13 @@ with tab_collect:
                 if effective_mode == "area"
                 else "bounding box"
             )
+            fallback_note = (
+                " (matched via typo-tolerant fallback)"
+                if location.get("resolved_via")
+                else ""
+            )
             st.success(
-                f"Location found: {location['display_name']} "
+                f"Location found{fallback_note}: {location['display_name']} "
                 f"(querying {mode_note}; bounding box: {location['south']:.4f}, {location['west']:.4f}, "
                 f"{location['north']:.4f}, {location['east']:.4f})"
             )
